@@ -1,4 +1,4 @@
-import type { MotionSample } from './device-motion'
+import type { MotionSample } from './device-motion.ts'
 
 const WINDOW_MS = 1_000
 const STATIONARY_WINDOW_MS = 400
