@@ -1,15 +1,30 @@
 {
   "name": "moada-ui",
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "Headless UI library for motion-adaptive web interfaces",
   "private": true,
   "type": "module",
-  "exports": {
-    ".": "./src/index.ts",
-    "./react": "./src/react.ts"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sor03-JP/moada-ui.git"
   },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.js"
+    },
+    "./react": {
+      "types": "./lib/react.d.ts",
+      "import": "./lib/react.js"
+    }
+  },
+  "files": ["lib", "SKILL.md"],
   "scripts": {
     "dev": "vite demo",
     "build": "vite build demo --base ./ --outDir ../dist --emptyOutDir",
+    "build:package": "node -e \"require('node:fs').rmSync('lib', { recursive: true, force: true })\" && tsc -p tsconfig.package.json",
+    "prepack": "npm run build:package",
     "lint": "node scripts/lint.mjs src/index.ts src/moada.ts demo/main.ts",
     "test": "node --test",
     "typecheck": "tsc --noEmit"

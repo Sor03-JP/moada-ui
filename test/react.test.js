@@ -3,9 +3,9 @@ import { test } from 'node:test'
 import { JSDOM } from 'jsdom'
 import { act, createElement, StrictMode } from 'react'
 import { renderToString } from 'react-dom/server'
-import { createMoada } from 'moada-ui'
-import { useMoada } from 'moada-ui/react'
+import { createMoada } from '../src/index.ts'
 import { createMoadaWithMotionSource } from '../src/moada.ts'
+import { useMoada } from '../src/react.ts'
 
 function Status({ moada }) {
   const { status, physicalState, displayMode } = useMoada(moada)
