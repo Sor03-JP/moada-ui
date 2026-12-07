@@ -25,6 +25,11 @@ button {
 dt { font-weight: 600; }
 dd { margin: 0; }
 
+#motion-diagnostics {
+  max-height: 24rem;
+  overflow: auto;
+}
+
 .preview {
   font-size: var(--preview-size, 1rem);
   border: 1px solid currentColor;
