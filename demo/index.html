@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Moada UI Demo</title>
+    <link rel="stylesheet" href="./style.css">
+  </head>
+  <body data-display-mode="normal">
+    <main>
+      <h1>Moada UI Demo</h1>
+      <div class="controls">
+        <button id="adapt-on" type="button">Enable motion</button>
+        <button id="adapt-off" type="button" disabled>Disable motion</button>
+      </div>
+      <p id="adapt-status" role="status">Motion adaptation is off.</p>
+      <dl>
+        <div><dt>Physical state</dt><dd id="physical-state">unknown</dd></div>
+        <div><dt>Display mode</dt><dd id="display-mode">normal</dd></div>
+      </dl>
+      <section class="preview" aria-labelledby="preview-title">
+        <h2 id="preview-title">Sample departure</h2>
+        <p>Eastbound</p>
+        <p>Platform 2 · 3 min</p>
+      </section>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
