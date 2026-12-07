@@ -6,7 +6,7 @@ const STATIONARY_WINDOW_MS = 400
 const EVALUATION_INTERVAL_MS = 200
 const MAX_SAMPLE_GAP_MS = 100
 const MAX_EVALUATION_GAP_MS = 600
-const STABLE_DURATION_MS = 400
+export const STABLE_DURATION_MS = 400
 const MAX_BUFFERED_SAMPLES = 1_024
 
 export type PhysicalState = 'unknown' | 'stationary' | 'walking' | 'running'
