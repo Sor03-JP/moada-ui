@@ -1,5 +1,6 @@
 import type { createDeviceMotionSource, DeviceMotionNotification, DeviceMotionStartResult, MotionSample } from './device-motion.ts'
 import { createPhysicalStateEstimator, type PhysicalState } from './physical-state-estimation.ts'
+import { defaultThresholds, type MoadaOptions } from './moada-options.ts'
 
 const SAMPLE_TIMEOUT_MS = 600
 const DISPLAY_HOLD_MS = 1_000
@@ -18,6 +19,8 @@ export interface Moada {
   stop(): void
   getSnapshot(): MoadaSnapshot
   subscribe(listener: () => void): () => void
+  setOptions(options: MoadaOptions): void
+  resetOptions(): void
 }
 
 interface MotionClock {
@@ -36,6 +39,7 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
   const subscriptions = new Set<{ listener: () => void }>()
   const initialSnapshot: MoadaSnapshot = Object.freeze({ status: 'idle', physicalState: 'unknown', displayMode: 'normal' })
   let snapshot = initialSnapshot
+  let thresholds = defaultThresholds
   let estimator: ReturnType<typeof createPhysicalStateEstimator> | undefined
   let sampleDeadlineMs: number | undefined
   let displayDeadlineMs: number | undefined
@@ -106,7 +110,7 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
       if (current.append(sample) === 'accepted') {
         sampleDeadlineMs = atMs + SAMPLE_TIMEOUT_MS
         if (estimator) {
-          const estimate = current.evaluate(atMs)
+          const estimate = current.evaluate(atMs, thresholds)
           if (estimate.status === 'evaluated') {
             physicalState = estimate.stabilizedState
             if (physicalState === 'unknown') lostAtMs ??= atMs
@@ -150,6 +154,30 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
     }
   }
 
+  function setOptions(options: MoadaOptions) {
+    if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+      throw new TypeError('options must be an object')
+    }
+    const {
+      walkingThreshold = thresholds.walkingThreshold,
+      runningThreshold = thresholds.runningThreshold,
+    } = options
+
+    if (!Number.isFinite(walkingThreshold) || walkingThreshold <= 0) {
+      throw new RangeError('walkingThreshold must be finite and positive')
+    }
+    if (!Number.isFinite(runningThreshold) || runningThreshold <= 0) {
+      throw new RangeError('runningThreshold must be finite and positive')
+    }
+    if (walkingThreshold >= runningThreshold) {
+      throw new RangeError('walkingThreshold must be less than runningThreshold')
+    }
+    if (walkingThreshold === thresholds.walkingThreshold && runningThreshold === thresholds.runningThreshold) return
+
+    thresholds = { walkingThreshold, runningThreshold }
+    estimator?.clearCandidate()
+  }
+
   return {
     start() {
       if (snapshot.status === 'requesting' || snapshot.status === 'active') return source.start()
@@ -178,6 +206,8 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
       }
     },
     getSnapshot() { return snapshot },
+    setOptions,
+    resetOptions() { setOptions(defaultThresholds) },
     subscribe(listener) {
       const subscription = { listener }
       subscriptions.add(subscription)
