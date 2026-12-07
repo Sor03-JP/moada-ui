@@ -1,5 +1,8 @@
-import type { createDeviceMotionSource, DeviceMotionNotification, DeviceMotionStartResult } from './device-motion.ts'
+import type { createDeviceMotionSource, DeviceMotionNotification, DeviceMotionStartResult, MotionSample } from './device-motion.ts'
 import { createPhysicalStateEstimator, type PhysicalState } from './physical-state-estimation.ts'
+
+const SAMPLE_TIMEOUT_MS = 600
+const DISPLAY_HOLD_MS = 1_000
 
 export type DisplayMode = 'normal' | 'walking' | 'running'
 export type MoadaStatus = 'requesting' | DeviceMotionStartResult
@@ -17,16 +20,30 @@ export interface Moada {
   subscribe(listener: () => void): () => void
 }
 
-export function createMoadaWithMotionSource(createSource: typeof createDeviceMotionSource): Moada {
+interface MotionClock {
+  now(): number
+  setTimeout(callback: () => void, delayMs: number): ReturnType<typeof setTimeout>
+  clearTimeout(id: ReturnType<typeof setTimeout>): void
+}
+
+const browserClock: MotionClock = {
+  now: () => performance.now(),
+  setTimeout: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
+  clearTimeout: (id) => globalThis.clearTimeout(id),
+}
+
+export function createMoadaWithMotionSource(createSource: typeof createDeviceMotionSource, clock = browserClock): Moada {
   const subscriptions = new Set<{ listener: () => void }>()
   const initialSnapshot: MoadaSnapshot = Object.freeze({ status: 'idle', physicalState: 'unknown', displayMode: 'normal' })
   let snapshot = initialSnapshot
   let estimator: ReturnType<typeof createPhysicalStateEstimator> | undefined
+  let sampleDeadlineMs: number | undefined
+  let displayDeadlineMs: number | undefined
+  let timer: { atMs: number; id: ReturnType<typeof setTimeout> } | undefined
   const source = createSource(handleMotion)
 
-  function update(status: MoadaStatus, physicalState: PhysicalState = 'unknown') {
-    if (status === snapshot.status && physicalState === snapshot.physicalState) return
-    const displayMode = physicalState === 'walking' || physicalState === 'running' ? physicalState : 'normal'
+  function update(status: MoadaStatus, physicalState: PhysicalState = 'unknown', displayMode: DisplayMode = 'normal') {
+    if (status === snapshot.status && physicalState === snapshot.physicalState && displayMode === snapshot.displayMode) return
     snapshot = Object.freeze({ status, physicalState, displayMode })
     notifySubscribers(snapshot)
   }
@@ -44,25 +61,93 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
     }
   }
 
+  function cancelDeadline() {
+    if (!timer) return
+    clock.clearTimeout(timer.id)
+    timer = undefined
+  }
+
+  function scheduleDeadline() {
+    const atMs = Math.min(sampleDeadlineMs ?? Infinity, displayDeadlineMs ?? Infinity)
+    if (atMs === Infinity || (timer && atMs < timer.atMs)) cancelDeadline()
+    if (atMs === Infinity || timer) return
+
+    const pending = {
+      atMs,
+      id: clock.setTimeout(() => {
+        if (timer !== pending) return
+        timer = undefined
+        advanceMotion(clock.now())
+      }, Math.max(0, Math.ceil(atMs - clock.now()))),
+    }
+    timer = pending
+  }
+
+  function resetMotion() {
+    estimator = undefined
+    sampleDeadlineMs = undefined
+    displayDeadlineMs = undefined
+    cancelDeadline()
+  }
+
+  function advanceMotion(atMs: number, sample?: MotionSample) {
+    let { physicalState, displayMode } = snapshot
+    let lostAtMs: number | undefined
+
+    if (sampleDeadlineMs !== undefined && atMs >= sampleDeadlineMs) {
+      lostAtMs = sampleDeadlineMs
+      sampleDeadlineMs = undefined
+      estimator = undefined
+      physicalState = 'unknown'
+    }
+
+    if (sample) {
+      const current = estimator ?? createPhysicalStateEstimator(atMs)
+      if (current.append(sample) === 'accepted') {
+        sampleDeadlineMs = atMs + SAMPLE_TIMEOUT_MS
+        if (estimator) {
+          const estimate = current.evaluate(atMs)
+          if (estimate.status === 'evaluated') {
+            physicalState = estimate.stabilizedState
+            if (physicalState === 'unknown') lostAtMs ??= atMs
+          }
+        }
+        estimator = current
+      }
+    }
+
+    if (snapshot.status === 'requesting' && !estimator) return
+    if (physicalState !== 'unknown') {
+      displayDeadlineMs = undefined
+      displayMode = physicalState === 'stationary' ? 'normal' : physicalState
+    } else if (displayMode !== 'normal' && lostAtMs !== undefined) {
+      displayDeadlineMs ??= lostAtMs + DISPLAY_HOLD_MS
+    }
+    if (displayDeadlineMs !== undefined && atMs >= displayDeadlineMs) {
+      displayDeadlineMs = undefined
+      displayMode = 'normal'
+    }
+
+    scheduleDeadline()
+    update('active', physicalState, displayMode)
+  }
+
   function handleMotion(notification: DeviceMotionNotification) {
     if (notification.type === 'start-failure') {
       if (snapshot.status === 'requesting') update(notification.status)
       return
     }
 
-    if (notification.type === 'active') {
-      if (snapshot.status !== 'requesting') return
-      estimator = createPhysicalStateEstimator(notification.sample.receivedAtMs)
-    } else if (notification.type !== 'sample' || snapshot.status !== 'active') return
-
-    const sample = notification.sample
-    if (estimator?.append(sample) !== 'accepted') return
-    if (notification.type === 'active') {
+    if (notification.type === 'hidden' && snapshot.status === 'active') {
+      resetMotion()
       update('active')
       return
     }
-    const estimate = estimator.evaluate(sample.receivedAtMs)
-    if (estimate.status === 'evaluated') update('active', estimate.stabilizedState)
+
+    if ((notification.type === 'active' && snapshot.status === 'requesting')
+      || (notification.type === 'sample' && snapshot.status === 'active')) {
+      advanceMotion(notification.sample.receivedAtMs, notification.sample)
+    }
   }
 
   return {
@@ -85,7 +170,7 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
       const previous = snapshot
       const stopped = previous.status === 'idle' ? previous : Object.freeze({ ...initialSnapshot })
       snapshot = stopped
-      estimator = undefined
+      resetMotion()
       try {
         source.stop()
       } finally {

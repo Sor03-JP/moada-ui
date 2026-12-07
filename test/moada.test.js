@@ -5,6 +5,9 @@ import { createMoada } from '../src/index.ts'
 import { createMoadaWithMotionSource } from '../src/moada.ts'
 
 const idle = { status: 'idle', physicalState: 'unknown', displayMode: 'normal' }
+const activeNormal = { ...idle, status: 'active' }
+const heldWalking = { ...activeNormal, displayMode: 'walking' }
+const acceleration = { stationary: 0, walking: 2, running: 4 }
 const activation = { type: 'active', sample: { receivedAtMs: 0, x: 0, y: 0, z: 0 } }
 
 function activate(notify) {
@@ -12,29 +15,90 @@ function activate(notify) {
   return Promise.resolve('active')
 }
 
+function createClock() {
+  let nowMs = 0
+  let nextTimerId = 0
+  const timers = new Map()
+
+  function moveTo(atMs) {
+    assert.ok(atMs >= nowMs, 'The test clock cannot move backwards')
+    nowMs = atMs
+  }
+
+  return {
+    now: () => nowMs,
+    setTimeout(callback, delayMs) {
+      assert.ok(Number.isFinite(delayMs) && delayMs >= 0, 'The timer delay must be finite and non-negative')
+      const id = ++nextTimerId
+      timers.set(id, { callback, atMs: nowMs + delayMs })
+      return id
+    },
+    clearTimeout(id) { timers.delete(id) },
+    moveTo,
+    advanceTo(atMs) {
+      for (;;) {
+        const [next] = [...timers].sort(([, a], [, b]) => a.atMs - b.atMs)
+        if (!next || next[1].atMs > atMs) break
+        const [id, timer] = next
+        moveTo(Math.max(nowMs, timer.atMs))
+        timers.delete(id)
+        timer.callback()
+      }
+      moveTo(atMs)
+    },
+    pendingDeadlines: () => [...timers.values()].map(({ atMs }) => atMs),
+  }
+}
+
 function fixture(t, requestPermission) {
-  let receivedAtMs = 0
+  const clock = createClock()
   const document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
   const browser = Object.assign(new EventTarget(), {
     document,
     isSecureContext: true,
     DeviceMotionEvent: { requestPermission },
-    setTimeout,
-    clearTimeout,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
   })
   const moada = createMoadaWithMotionSource((notify) => createDeviceMotionSource(notify, {
     getBrowser: () => browser,
-    now: () => receivedAtMs,
-  }))
+    now: clock.now,
+  }), clock)
   t.after(moada.stop)
+
+  function emitSample(x) {
+    browser.dispatchEvent(Object.assign(new Event('devicemotion'), { acceleration: { x, y: 0, z: 0 } }))
+  }
+
+  function feed(fromMs, throughMs, x, intervalMs = 20) {
+    for (let atMs = fromMs; atMs <= throughMs; atMs += intervalMs) {
+      clock.advanceTo(atMs)
+      emitSample(x)
+    }
+  }
 
   return {
     moada,
-    feed(fromMs, throughMs, x) {
-      for (let atMs = fromMs; atMs <= throughMs; atMs += 20) {
-        receivedAtMs = atMs
-        browser.dispatchEvent(Object.assign(new Event('devicemotion'), { acceleration: { x, y: 0, z: 0 } }))
-      }
+    feed,
+    async startStable(physicalState = 'walking') {
+      const started = moada.start()
+      feed(0, 1_400, acceleration[physicalState])
+      assert.equal(await started, 'active')
+      const snapshot = moada.getSnapshot()
+      const displayMode = physicalState === 'stationary' ? 'normal' : physicalState
+      assert.deepEqual(snapshot, { status: 'active', physicalState, displayMode })
+      return snapshot
+    },
+    feedBeforeTimers(atMs, x) {
+      clock.moveTo(atMs)
+      emitSample(x)
+    },
+    advanceTo: clock.advanceTo,
+    flushTimers: () => clock.advanceTo(clock.now()),
+    pendingDeadlines: clock.pendingDeadlines,
+    setVisibility(visibilityState) {
+      document.visibilityState = visibilityState
+      document.dispatchEvent(new Event('visibilitychange'))
     },
   }
 }
@@ -68,7 +132,7 @@ test('publishes stable snapshots and maps stabilized physical states to display 
   assert.equal(moada.start(), started)
   feed(0, 1_000, 2)
   assert.equal(await started, 'active')
-  assert.deepEqual(moada.getSnapshot(), { ...idle, status: 'active' })
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
   assert.equal(moada.getSnapshot(), snapshots.at(-1))
 
   feed(1_020, 1_400, 2)
@@ -84,7 +148,7 @@ test('publishes stable snapshots and maps stabilized physical states to display 
   assert.deepEqual(moada.getSnapshot(), idle)
   assert.deepEqual(snapshots, [
     { ...idle, status: 'requesting' },
-    { ...idle, status: 'active' },
+    activeNormal,
     { status: 'active', physicalState: 'walking', displayMode: 'walking' },
     { status: 'active', physicalState: 'running', displayMode: 'running' },
     { status: 'active', physicalState: 'stationary', displayMode: 'normal' },
@@ -94,7 +158,7 @@ test('publishes stable snapshots and maps stabilized physical states to display 
   const restarted = moada.start()
   feed(4_000, 4_000, 4)
   assert.equal(await restarted, 'active')
-  assert.deepEqual(moada.getSnapshot(), { ...idle, status: 'active' })
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
 })
 
 test('reports denial and can restart once permission is granted', async (t) => {
@@ -108,7 +172,221 @@ test('reports denial and can restart once permission is granted', async (t) => {
   await Promise.resolve()
   feed(0, 0, 0)
   assert.equal(await restarted, 'active')
-  assert.deepEqual(moada.getSnapshot(), { ...idle, status: 'active' })
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
+})
+
+for (const mode of ['walking', 'running']) {
+  test(`holds ${mode} from the last valid sample even when evaluation is skipped`, async (t) => {
+    const { moada, feed, advanceTo, startStable } = fixture(t)
+    const moving = await startStable(mode)
+    const x = acceleration[mode]
+
+    const changes = []
+    moada.subscribe(() => changes.push(moada.getSnapshot()))
+    feed(1_420, 1_580, x)
+    feed(1_600, 2_160, NaN)
+    advanceTo(2_179)
+    assert.equal(moada.getSnapshot(), moving)
+    advanceTo(2_180)
+    const holding = { ...activeNormal, displayMode: mode }
+    assert.deepEqual(changes, [holding])
+    advanceTo(3_179)
+    assert.deepEqual(changes, [holding])
+    advanceTo(3_180)
+    assert.deepEqual(changes, [holding, activeNormal])
+
+    feed(3_280, 4_660, x)
+    assert.deepEqual(moada.getSnapshot(), activeNormal)
+    feed(4_680, 4_680, x)
+    assert.deepEqual(moada.getSnapshot(), moving)
+  })
+}
+
+test('a sample delivered before an overdue timer uses the original hold deadline', async (t) => {
+  const { moada, feed, feedBeforeTimers, advanceTo, flushTimers, pendingDeadlines, startStable } = fixture(t)
+  await startStable()
+
+  advanceTo(1_999)
+  assert.deepEqual(pendingDeadlines(), [2_000])
+  feedBeforeTimers(2_500, 2)
+  assert.deepEqual(moada.getSnapshot(), heldWalking)
+  flushTimers()
+  assert.deepEqual(pendingDeadlines(), [3_000])
+  feed(2_520, 2_980, 2)
+  advanceTo(2_999)
+  assert.equal(moada.getSnapshot().displayMode, 'walking')
+  advanceTo(3_000)
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
+  feed(3_000, 3_880, 2)
+  assert.equal(moada.getSnapshot().physicalState, 'unknown')
+  feed(3_900, 3_900, 2)
+  assert.equal(moada.getSnapshot().physicalState, 'walking')
+
+  feedBeforeTimers(5_499, 2)
+  assert.deepEqual(moada.getSnapshot(), heldWalking)
+  feedBeforeTimers(5_500, 2)
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
+  flushTimers()
+  assert.deepEqual(pendingDeadlines(), [6_100])
+})
+
+test('one late sample can expire the estimate and end the display hold', async (t) => {
+  const { moada, feedBeforeTimers, advanceTo, flushTimers, pendingDeadlines, startStable } = fixture(t)
+  await startStable()
+  advanceTo(1_999)
+  assert.deepEqual(pendingDeadlines(), [2_000])
+
+  const changes = []
+  moada.subscribe(() => changes.push(moada.getSnapshot()))
+  feedBeforeTimers(3_100, 2)
+  assert.deepEqual(changes, [activeNormal])
+  flushTimers()
+  assert.equal(changes.length, 1)
+  assert.deepEqual(pendingDeadlines(), [3_700])
+})
+
+test('a short gap keeps the estimator and a later expiry does not extend the hold', async (t) => {
+  const { moada, feed, advanceTo, pendingDeadlines, startStable } = fixture(t)
+  await startStable()
+
+  feed(1_520, 1_520, 2)
+  feed(1_620, 1_620, 2)
+  assert.deepEqual(moada.getSnapshot(), heldWalking)
+  feed(1_640, 2_600, 2)
+  advanceTo(2_620)
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
+  feed(2_620, 2_800, 2)
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
+  feed(2_820, 2_820, 2)
+  assert.equal(moada.getSnapshot().physicalState, 'walking')
+
+  const changes = []
+  moada.subscribe(() => changes.push(moada.getSnapshot()))
+  feed(3_020, 3_020, 2)
+  assert.deepEqual(changes, [heldWalking])
+  advanceTo(3_620)
+  assert.deepEqual(changes, [heldWalking])
+  advanceTo(4_019)
+  assert.deepEqual(changes, [heldWalking])
+  advanceTo(4_020)
+  assert.deepEqual(changes, [heldWalking, activeNormal])
+  assert.deepEqual(pendingDeadlines(), [])
+})
+
+test('expiring again during warm-up keeps the first display deadline', async (t) => {
+  const { moada, feed, advanceTo, pendingDeadlines, startStable } = fixture(t)
+  await startStable()
+
+  advanceTo(2_000)
+  const holding = moada.getSnapshot()
+  assert.deepEqual(holding, heldWalking)
+  feed(2_100, 2_100, 2)
+  assert.deepEqual(pendingDeadlines(), [2_700])
+  advanceTo(2_700)
+  assert.equal(moada.getSnapshot(), holding)
+  assert.deepEqual(pendingDeadlines(), [3_000])
+  advanceTo(2_999)
+  assert.equal(moada.getSnapshot(), holding)
+  advanceTo(3_000)
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
+  assert.deepEqual(pendingDeadlines(), [])
+})
+
+for (const [physicalState, displayMode, deadlinesAfterExpiry] of [
+  ['walking', 'walking', [4_080]],
+  ['stationary', 'normal', []],
+]) {
+  const holdOnExpiry = deadlinesAfterExpiry.length > 0 ? 'starts' : 'skips'
+  test(`${physicalState} recovery clears the old hold and ${holdOnExpiry} a new hold on expiry`, async (t) => {
+    const { moada, feed, advanceTo, pendingDeadlines, startStable } = fixture(t)
+    await startStable()
+    feed(1_480, 1_880, 2, 80)
+    assert.deepEqual(moada.getSnapshot(), heldWalking)
+
+    feed(1_890, 2_480, acceleration[physicalState], 10)
+    const recovered = moada.getSnapshot()
+    assert.deepEqual(recovered, { status: 'active', physicalState, displayMode })
+    advanceTo(2_880)
+    assert.equal(moada.getSnapshot(), recovered)
+    assert.deepEqual(pendingDeadlines(), [3_080])
+
+    advanceTo(3_080)
+    assert.deepEqual(moada.getSnapshot(), { ...activeNormal, displayMode })
+    assert.deepEqual(pendingDeadlines(), deadlinesAfterExpiry)
+  })
+}
+
+test('a sample at 600 ms starts a fresh estimator and one at 599 ms keeps it', async (t) => {
+  for (const [gapMs, expected] of [[599, 'walking'], [600, 'unknown']]) {
+    const { moada, feed, feedBeforeTimers, advanceTo, startStable } = fixture(t)
+    await startStable()
+
+    advanceTo(1_998)
+    feedBeforeTimers(1_400 + gapMs, 2)
+    assert.deepEqual(moada.getSnapshot(), heldWalking)
+    feed(2_020, 2_180, 2)
+    feed(2_198, 2_198, 2)
+    feed(2_298, 2_298, 2)
+    feed(2_300, 3_300, 2)
+    assert.equal(moada.getSnapshot().physicalState, expected, `${gapMs} ms without samples`)
+    feed(3_320, 3_400, 2)
+    assert.equal(moada.getSnapshot().physicalState, 'walking')
+  }
+})
+
+for (const physicalState of ['walking', 'stationary']) {
+  test(`hiding the tab while ${physicalState} restores normal immediately and clears deadlines`, async (t) => {
+    const { moada, pendingDeadlines, setVisibility, startStable } = fixture(t)
+    await startStable(physicalState)
+    assert.ok(pendingDeadlines().length > 0)
+
+    const changes = []
+    moada.subscribe(() => changes.push(moada.getSnapshot()))
+    setVisibility('hidden')
+    assert.deepEqual(changes, [activeNormal])
+    assert.deepEqual(pendingDeadlines(), [])
+  })
+}
+
+test('expires during warm-up and clears pending deadlines when hidden or stopped', async (t) => {
+  const { moada, feed, advanceTo, pendingDeadlines, setVisibility } = fixture(t)
+  const started = moada.start()
+  feed(0, 100, 2)
+  assert.equal(await started, 'active')
+  advanceTo(699)
+  assert.deepEqual(pendingDeadlines(), [700])
+  advanceTo(700)
+  assert.deepEqual(pendingDeadlines(), [])
+  feed(760, 2_140, 2)
+  assert.equal(moada.getSnapshot().physicalState, 'unknown')
+  feed(2_160, 2_160, 2)
+  assert.equal(moada.getSnapshot().displayMode, 'walking')
+
+  advanceTo(2_760)
+  assert.deepEqual(moada.getSnapshot(), heldWalking)
+  assert.deepEqual(pendingDeadlines(), [3_760])
+  setVisibility('hidden')
+  const hidden = moada.getSnapshot()
+  assert.deepEqual(hidden, activeNormal)
+  assert.deepEqual(pendingDeadlines(), [])
+  feed(2_780, 2_940, 2)
+  assert.deepEqual(pendingDeadlines(), [])
+  advanceTo(4_000)
+  assert.equal(moada.getSnapshot(), hidden)
+  setVisibility('visible')
+  feed(4_020, 5_400, 2)
+  assert.equal(moada.getSnapshot(), hidden)
+  feed(5_420, 5_420, 2)
+  assert.equal(moada.getSnapshot().displayMode, 'walking')
+
+  advanceTo(6_020)
+  assert.deepEqual(pendingDeadlines(), [7_020])
+  moada.stop()
+  const stopped = moada.getSnapshot()
+  assert.deepEqual(pendingDeadlines(), [])
+  advanceTo(7_020)
+  assert.equal(moada.getSnapshot(), stopped)
+  assert.deepEqual(stopped, idle)
 })
 
 test('a subscriber can stop before permission settles without a stale notification', async (t) => {
@@ -151,7 +429,7 @@ test('notifies idle once when a subscriber restarts and stops during the idle no
   assert.deepEqual(statuses, ['requesting', 'requesting', 'idle'])
 })
 
-test('synchronous startup results are not overwritten by the requesting snapshot', async () => {
+test('synchronous startup results are not overwritten by the requesting snapshot', async (t) => {
   const failure = { type: 'start-failure', status: 'unavailable', reason: 'device-motion-unsupported', atMs: 0 }
   for (const [notification, expected] of [[failure, 'unavailable'], [activation, 'active']]) {
     const moada = createMoadaWithMotionSource((notify) => ({
@@ -160,28 +438,32 @@ test('synchronous startup results are not overwritten by the requesting snapshot
         return Promise.resolve(expected)
       },
       stop() {},
-    }))
+    }), createClock())
+    t.after(moada.stop)
     assert.equal(await moada.start(), expected)
     assert.equal(moada.getSnapshot().status, expected)
   }
 })
 
-test('ignores startup notifications after stopping', async () => {
+test('ignores startup notifications after stopping', async (t) => {
   let emit
+  const clock = createClock()
   const pending = Promise.withResolvers()
   const moada = createMoadaWithMotionSource((notify) => {
     emit = notify
     return { start: () => pending.promise, stop: () => pending.resolve('idle') }
-  })
+  }, clock)
+  t.after(moada.stop)
   const started = moada.start()
   moada.stop()
   emit({ type: 'start-failure', status: 'unavailable', reason: 'no-events', atMs: 3_000 })
   emit({ type: 'active', sample: { receivedAtMs: 3_000, x: 0, y: 0, z: 0 } })
   assert.equal(await started, 'idle')
   assert.deepEqual(moada.getSnapshot(), idle)
+  assert.deepEqual(clock.pendingDeadlines(), [])
 })
 
-test('ignores synchronous source notifications during cleanup and allows restart from idle', async () => {
+test('ignores synchronous source notifications during cleanup and allows restart from idle', async (t) => {
   const pending = Promise.withResolvers()
   let starts = 0
   const moada = createMoadaWithMotionSource((notify) => ({
@@ -193,7 +475,8 @@ test('ignores synchronous source notifications during cleanup and allows restart
       notify({ type: 'start-failure', status: 'unavailable', reason: 'no-events', atMs: 0 })
       pending.resolve('idle')
     },
-  }))
+  }), createClock())
+  t.after(moada.stop)
   const statuses = []
   let restarted
   moada.subscribe(() => {
@@ -210,7 +493,7 @@ test('ignores synchronous source notifications during cleanup and allows restart
   assert.deepEqual(statuses, ['requesting', 'idle', 'active'])
 })
 
-test('a synchronous start error restores the previous snapshot and allows a retry', async () => {
+test('a synchronous start error restores the previous snapshot and allows a retry', async (t) => {
   const error = new Error('Start failed')
   let shouldThrow = true
   const moada = createMoadaWithMotionSource((notify) => ({
@@ -219,7 +502,8 @@ test('a synchronous start error restores the previous snapshot and allows a retr
       return activate(notify)
     },
     stop() {},
-  }))
+  }), createClock())
+  t.after(moada.stop)
   const initial = moada.getSnapshot()
 
   assert.throws(() => moada.start(), error)
@@ -230,12 +514,13 @@ test('a synchronous start error restores the previous snapshot and allows a retr
   assert.equal(moada.getSnapshot().status, 'active')
 })
 
-test('a stop error still restores the idle snapshot and allows a restart', async () => {
+test('a stop error still restores the idle snapshot and allows a restart', async (t) => {
   const error = new Error('Stop failed')
   const moada = createMoadaWithMotionSource((notify) => ({
     start: () => activate(notify),
     stop() { throw error },
-  }))
+  }), createClock())
+  t.after(() => assert.throws(() => moada.stop(), error))
   const initial = moada.getSnapshot()
   const statuses = []
   moada.subscribe(() => statuses.push(moada.getSnapshot().status))
