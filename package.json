@@ -4,10 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "dev": "vite demo",
+    "build": "vite build demo --base ./ --outDir ../dist --emptyOutDir",
     "test": "node --test",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "typescript": "6.0.3"
+    "typescript": "6.0.3",
+    "vite": "^8.4.1"
   }
 }

@@ -8,5 +8,5 @@
     "strict": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["src"]
+  "include": ["src", "demo/main.ts"]
 }
