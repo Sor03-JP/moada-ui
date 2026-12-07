@@ -25,3 +25,28 @@ For each evaluation, compare the RMS used for classification, the classified sta
 Times are milliseconds since the latest start attempt. An `ongoing` issue remains unresolved, including while the tab is hidden or after a start fails. A newly accepted valid sample marks the issue `recovered`. Calling `stop()` marks an unresolved issue `stopped`.
 An interruption records the sample deadline. When a display hold ends during an evaluation, that evaluation records the RMS and the return to normal. Otherwise, a `hold-ended` entry records the return.
 You can still read diagnostics after stopping. A new start clears the diagnostics, and a threshold change clears the evaluation history.
+
+## Use with React
+
+`useMoada(moada)` reads the current snapshot and updates the component when it changes. It uses a normal display during server rendering and the first hydration render. The component that owns the Moada instance decides when to start and stop acquisition.
+
+```jsx
+import { useEffect, useState } from 'react'
+import { createMoada } from 'moada-ui'
+import { useMoada } from 'moada-ui/react'
+
+export function MotionPanel() {
+  const [moada] = useState(() => createMoada())
+  const { displayMode, status } = useMoada(moada)
+
+  useEffect(() => () => moada.stop(), [moada])
+
+  return (
+    <section data-display-mode={displayMode}>
+      <button onClick={() => void moada.start()}>Enable motion</button>
+      <button onClick={() => moada.stop()}>Disable motion</button>
+      <p role="status">{status}</p>
+    </section>
+  )
+}
+```
