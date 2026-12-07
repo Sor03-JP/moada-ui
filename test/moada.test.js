@@ -127,6 +127,9 @@ test('the public entry can create Moada without a browser and reports unavailabl
   assert.deepEqual(initial, idle)
   assert.ok(Object.isFrozen(initial))
   assert.equal(moada.getSnapshot(), initial)
+  assert.deepEqual(moada.getDiagnostics(), {
+    history: [], lastIssue: null, settings: { walkingThreshold: 0.8, runningThreshold: 3.4, stableDurationMs: 400 },
+  })
 
   const statuses = []
   moada.subscribe(() => statuses.push(moada.getSnapshot().status))
@@ -275,13 +278,168 @@ test('reports denial and can restart once permission is granted', async (t) => {
   const { moada, feed } = fixture(t, async () => permission)
   assert.equal(await moada.start(), 'denied')
   assert.deepEqual(moada.getSnapshot(), { ...idle, status: 'denied' })
+  assert.deepEqual(moada.getDiagnostics().lastIssue, { atMs: 0, reason: 'permission-denied', status: 'ongoing' })
 
   permission = 'granted'
   const restarted = moada.start()
+  assert.equal(moada.getDiagnostics().lastIssue, null)
   await Promise.resolve()
   feed(0, 0, 0)
   assert.equal(await restarted, 'active')
   assert.deepEqual(moada.getSnapshot(), activeNormal)
+})
+
+test('records classification RMS and keeps only the latest 100 evaluations', async (t) => {
+  const { moada, feed } = fixture(t)
+  const started = moada.start()
+  feed(0, 980, 4)
+  assert.equal(await started, 'active')
+  assert.deepEqual(moada.getDiagnostics().history, [])
+
+  feed(1_000, 1_400, 4)
+  const earlier = moada.getDiagnostics()
+  assert.deepEqual(earlier.history[0], {
+    type: 'evaluation', atMs: 1_000, rms: 4, classifiedState: 'running', stabilizedState: 'unknown', displayMode: 'normal',
+  })
+  assert.equal(earlier.history.at(-1).displayMode, 'running')
+  assert.ok(Object.isFrozen(earlier))
+  assert.ok(Object.isFrozen(earlier.history[0]))
+  assert.ok(Object.isFrozen(earlier.history))
+  assert.ok(Object.isFrozen(earlier.settings))
+
+  feed(1_420, 1_800, 0)
+  assert.deepEqual(moada.getDiagnostics().history.at(-1), {
+    type: 'evaluation', atMs: 1_800, rms: 0, classifiedState: 'stationary', stabilizedState: 'running', displayMode: 'running',
+  })
+  feed(1_820, 22_800, 0)
+  const full = moada.getDiagnostics()
+  assert.equal(earlier.history.length, 3)
+  assert.equal(full.history.length, 100)
+  assert.equal(full.history[0].atMs, 3_000)
+  assert.equal(full.history.at(-1).atMs, 22_800)
+
+  assert.equal(await moada.start(), 'active')
+  moada.setOptions({ walkingThreshold: 0.8 })
+  assert.deepEqual(moada.getDiagnostics(), full)
+  moada.setOptions({ walkingThreshold: 0.9 })
+  assert.deepEqual(moada.getDiagnostics(), {
+    history: [], lastIssue: null, settings: { walkingThreshold: 0.9, runningThreshold: 3.4, stableDurationMs: 400 },
+  })
+  feed(22_820, 23_000, 0)
+  const beforeStop = moada.getDiagnostics()
+  assert.equal(beforeStop.history.length, 1)
+  moada.stop()
+  assert.deepEqual(moada.getDiagnostics(), beforeStop)
+  const restarted = moada.start()
+  assert.deepEqual(moada.getDiagnostics().history, [])
+  feed(23_020, 24_020, 0)
+  assert.equal(await restarted, 'active')
+  assert.equal(moada.getDiagnostics().history[0].atMs, 1_020)
+})
+
+test('records permission exceptions before publishing startup failure and clears on retry', async (t) => {
+  const { moada, advanceTo } = fixture(t, async () => { throw new DOMException('Gesture required', 'NotAllowedError') })
+  const issues = []
+  moada.subscribe(() => {
+    if (moada.getSnapshot().status === 'unavailable') issues.push(moada.getDiagnostics().lastIssue)
+  })
+  advanceTo(500)
+  const started = moada.start()
+  assert.equal(moada.start(), started)
+  advanceTo(520)
+  assert.equal(await started, 'unavailable')
+  const issue = { atMs: 20, status: 'ongoing', reason: 'permission-error', errorName: 'NotAllowedError' }
+  assert.deepEqual(issues, [issue])
+  assert.deepEqual(moada.getDiagnostics().lastIssue, issue)
+  assert.ok(Object.isFrozen(moada.getDiagnostics().lastIssue))
+
+  moada.stop()
+  assert.deepEqual(moada.getDiagnostics().lastIssue, { ...issue, status: 'stopped' })
+  const restarted = moada.start()
+  assert.equal(moada.getDiagnostics().lastIssue, null)
+  assert.equal(await restarted, 'unavailable')
+  assert.deepEqual(moada.getDiagnostics().lastIssue, { ...issue, atMs: 0 })
+})
+
+test('distinguishes no startup events from invalid acceleration', async (t) => {
+  for (const reason of ['no-events', 'invalid-acceleration']) {
+    const { moada, feed, advanceTo } = fixture(t)
+    const started = moada.start()
+    if (reason === 'invalid-acceleration') feed(100, 100, NaN)
+    advanceTo(3_000)
+    assert.equal(await started, 'unavailable')
+    assert.deepEqual(moada.getDiagnostics().lastIssue, { atMs: 3_000, status: 'ongoing', reason })
+  }
+})
+
+test('records interruptions, display hold expiry, and recovery without mixing in invalid samples', async (t) => {
+  const { moada, feed, advanceTo, setVisibility, startStable } = fixture(t)
+  await startStable()
+  advanceTo(2_000)
+  const interruption = { atMs: 2_000, status: 'ongoing', reason: 'motion-interrupted' }
+  assert.deepEqual(moada.getDiagnostics().lastIssue, interruption)
+  assert.equal(moada.getDiagnostics().history.at(-1).type, 'evaluation')
+  advanceTo(3_000)
+  assert.deepEqual(moada.getDiagnostics().history.at(-1), {
+    type: 'hold-ended', atMs: 3_000, rms: null, classifiedState: 'unknown', stabilizedState: 'unknown', displayMode: 'normal',
+  })
+
+  feed(3_020, 3_020, 2)
+  assert.deepEqual(moada.getDiagnostics().lastIssue, { ...interruption, status: 'recovered' })
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
+  feed(3_040, 4_420, 2)
+  assert.equal(moada.getDiagnostics().history.at(-1).displayMode, 'walking')
+
+  feed(4_440, 4_460, NaN)
+  const invalid = { atMs: 4_440, status: 'ongoing', reason: 'invalid-acceleration' }
+  assert.deepEqual(moada.getDiagnostics().lastIssue, invalid)
+  advanceTo(5_020)
+  assert.deepEqual(moada.getDiagnostics().lastIssue, invalid)
+  feed(5_040, 5_040, 2)
+  assert.deepEqual(moada.getDiagnostics().lastIssue, { ...invalid, status: 'recovered' })
+
+  advanceTo(5_640)
+  assert.deepEqual(moada.getDiagnostics().lastIssue, { ...interruption, atMs: 5_640 })
+  feed(5_660, 5_660, NaN)
+  const latest = { ...invalid, atMs: 5_660 }
+  assert.deepEqual(moada.getDiagnostics().lastIssue, latest)
+  setVisibility('hidden')
+  assert.deepEqual(moada.getDiagnostics().lastIssue, latest)
+  moada.stop()
+  assert.deepEqual(moada.getDiagnostics().lastIssue, { ...latest, status: 'stopped' })
+})
+
+test('clears history on threshold changes and reset while preserving the last issue', async (t) => {
+  const { moada, feed, startStable } = fixture(t)
+  await startStable()
+  feed(1_420, 1_420, NaN)
+  const before = moada.getDiagnostics()
+
+  assert.throws(() => moada.setOptions({ walkingThreshold: -1 }), RangeError)
+  assert.deepEqual(moada.getDiagnostics(), before)
+  moada.setOptions({ walkingThreshold: 0.9 })
+  assert.deepEqual(moada.getDiagnostics().history, [])
+  assert.equal(moada.getDiagnostics().lastIssue, before.lastIssue)
+
+  feed(1_440, 1_600, 2)
+  const recovered = moada.getDiagnostics()
+  assert.equal(recovered.history.length, 1)
+  assert.equal(recovered.lastIssue.status, 'recovered')
+  moada.resetOptions()
+  assert.deepEqual(moada.getDiagnostics(), { ...before, history: [], lastIssue: recovered.lastIssue })
+})
+
+test('keeps one evaluation with its RMS when the display hold ends at the same time', async (t) => {
+  const { moada, feed, feedBeforeTimers, flushTimers, startStable } = fixture(t)
+  await startStable()
+  feed(1_620, 2_600, 2)
+  assert.deepEqual(moada.getSnapshot(), heldWalking)
+
+  feedBeforeTimers(2_620, 2)
+  flushTimers()
+  assert.deepEqual(moada.getDiagnostics().history.filter(({ atMs }) => atMs === 2_620), [
+    { type: 'evaluation', atMs: 2_620, rms: 2, classifiedState: 'walking', stabilizedState: 'unknown', displayMode: 'normal' },
+  ])
 })
 
 for (const mode of ['walking', 'running']) {
@@ -349,6 +507,9 @@ test('one late sample can expire the estimate and end the display hold', async (
   moada.subscribe(() => changes.push(moada.getSnapshot()))
   feedBeforeTimers(3_100, 2)
   assert.deepEqual(changes, [activeNormal])
+  const { history, lastIssue } = moada.getDiagnostics()
+  assert.equal(history.at(-1).atMs, 3_100)
+  assert.deepEqual(lastIssue, { atMs: 2_000, status: 'recovered', reason: 'motion-interrupted' })
   flushTimers()
   assert.equal(changes.length, 1)
   assert.deepEqual(pendingDeadlines(), [3_700])
@@ -361,6 +522,9 @@ test('a short gap keeps the estimator and a later expiry does not extend the hol
   feed(1_520, 1_520, 2)
   feed(1_620, 1_620, 2)
   assert.deepEqual(moada.getSnapshot(), heldWalking)
+  assert.deepEqual(moada.getDiagnostics().history.at(-1), {
+    type: 'evaluation', atMs: 1_620, rms: null, classifiedState: 'unknown', stabilizedState: 'unknown', displayMode: 'walking',
+  })
   feed(1_640, 2_600, 2)
   advanceTo(2_620)
   assert.deepEqual(moada.getSnapshot(), activeNormal)
@@ -602,23 +766,30 @@ test('ignores synchronous source notifications during cleanup and allows restart
   assert.deepEqual(statuses, ['requesting', 'idle', 'active'])
 })
 
-test('a synchronous start error restores the previous snapshot and allows a retry', async (t) => {
+test('a synchronous start error restores the previous snapshot and diagnostics', async (t) => {
   const error = new Error('Start failed')
-  let shouldThrow = true
+  let starts = 0
   const moada = createMoadaWithMotionSource((notify) => ({
     start() {
-      if (shouldThrow) throw error
+      starts++
+      if (starts === 1) {
+        notify({ type: 'start-failure', status: 'unavailable', reason: 'no-events', atMs: 0 })
+        return Promise.resolve('unavailable')
+      }
+      if (starts === 2) throw error
       return activate(notify)
     },
     stop() {},
   }), createClock())
   t.after(moada.stop)
-  const initial = moada.getSnapshot()
+  assert.equal(await moada.start(), 'unavailable')
+  const previous = moada.getSnapshot()
+  const diagnostics = moada.getDiagnostics()
 
   assert.throws(() => moada.start(), error)
-  assert.equal(moada.getSnapshot(), initial)
+  assert.equal(moada.getSnapshot(), previous)
+  assert.deepEqual(moada.getDiagnostics(), diagnostics)
 
-  shouldThrow = false
   assert.equal(await moada.start(), 'active')
   assert.equal(moada.getSnapshot().status, 'active')
 })

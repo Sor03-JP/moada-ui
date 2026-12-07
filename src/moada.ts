@@ -1,6 +1,7 @@
 import type { createDeviceMotionSource, DeviceMotionNotification, DeviceMotionStartResult, MotionSample } from './device-motion.ts'
-import { createPhysicalStateEstimator, type PhysicalState } from './physical-state-estimation.ts'
+import { createPhysicalStateEstimator, type MotionEstimate, type PhysicalState } from './physical-state-estimation.ts'
 import { defaultThresholds, type MoadaOptions } from './moada-options.ts'
+import { createMotionDiagnostics, type MoadaDiagnostics } from './motion-diagnostics.ts'
 
 const SAMPLE_TIMEOUT_MS = 600
 const DISPLAY_HOLD_MS = 1_000
@@ -18,6 +19,7 @@ export interface Moada {
   start(): Promise<DeviceMotionStartResult>
   stop(): void
   getSnapshot(): MoadaSnapshot
+  getDiagnostics(): MoadaDiagnostics
   subscribe(listener: () => void): () => void
   setOptions(options: MoadaOptions): void
   resetOptions(): void
@@ -40,6 +42,7 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
   const initialSnapshot: MoadaSnapshot = Object.freeze({ status: 'idle', physicalState: 'unknown', displayMode: 'normal' })
   let snapshot = initialSnapshot
   let thresholds = defaultThresholds
+  let diagnostics = createMotionDiagnostics()
   let estimator: ReturnType<typeof createPhysicalStateEstimator> | undefined
   let sampleDeadlineMs: number | undefined
   let displayDeadlineMs: number | undefined
@@ -97,9 +100,11 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
   function advanceMotion(atMs: number, sample?: MotionSample) {
     let { physicalState, displayMode } = snapshot
     let lostAtMs: number | undefined
+    let estimate: MotionEstimate | undefined
 
     if (sampleDeadlineMs !== undefined && atMs >= sampleDeadlineMs) {
       lostAtMs = sampleDeadlineMs
+      diagnostics.reportIssue(lostAtMs, 'motion-interrupted')
       sampleDeadlineMs = undefined
       estimator = undefined
       physicalState = 'unknown'
@@ -108,10 +113,12 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
     if (sample) {
       const current = estimator ?? createPhysicalStateEstimator(atMs)
       if (current.append(sample) === 'accepted') {
+        diagnostics.finishIssue('recovered')
         sampleDeadlineMs = atMs + SAMPLE_TIMEOUT_MS
         if (estimator) {
-          const estimate = current.evaluate(atMs, thresholds)
-          if (estimate.status === 'evaluated') {
+          const evaluation = current.evaluate(atMs, thresholds)
+          if (evaluation.status === 'evaluated') {
+            estimate = evaluation
             physicalState = estimate.stabilizedState
             if (physicalState === 'unknown') lostAtMs ??= atMs
           }
@@ -127,9 +134,21 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
     } else if (displayMode !== 'normal' && lostAtMs !== undefined) {
       displayDeadlineMs ??= lostAtMs + DISPLAY_HOLD_MS
     }
-    if (displayDeadlineMs !== undefined && atMs >= displayDeadlineMs) {
+    const holdEnded = displayDeadlineMs !== undefined && atMs >= displayDeadlineMs
+    if (holdEnded) {
       displayDeadlineMs = undefined
       displayMode = 'normal'
+    }
+
+    if (estimate || holdEnded) {
+      diagnostics.record({
+        type: estimate ? 'evaluation' : 'hold-ended',
+        atMs,
+        rms: estimate?.classificationRms ?? null,
+        classifiedState: estimate?.classifiedState ?? 'unknown',
+        stabilizedState: physicalState,
+        displayMode,
+      })
     }
 
     scheduleDeadline()
@@ -138,7 +157,15 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
 
   function handleMotion(notification: DeviceMotionNotification) {
     if (notification.type === 'start-failure') {
-      if (snapshot.status === 'requesting') update(notification.status)
+      if (snapshot.status === 'requesting') {
+        diagnostics.reportIssue(notification.atMs, notification.reason, notification.errorName)
+        update(notification.status)
+      }
+      return
+    }
+
+    if (notification.type === 'invalid-sample' && snapshot.status === 'active') {
+      diagnostics.reportIssue(notification.atMs, 'invalid-acceleration')
       return
     }
 
@@ -176,19 +203,25 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
 
     thresholds = { walkingThreshold, runningThreshold }
     estimator?.clearCandidate()
+    diagnostics.clearHistory()
   }
 
   return {
     start() {
       if (snapshot.status === 'requesting' || snapshot.status === 'active') return source.start()
       const previous = snapshot
+      const previousDiagnostics = diagnostics
       const requesting: MoadaSnapshot = Object.freeze({ ...initialSnapshot, status: 'requesting' })
+      diagnostics = createMotionDiagnostics(clock.now())
       snapshot = requesting
       let result: Promise<DeviceMotionStartResult>
       try {
         result = source.start()
       } catch (error) {
-        if (snapshot === requesting) snapshot = previous
+        if (snapshot === requesting) {
+          snapshot = previous
+          diagnostics = previousDiagnostics
+        }
         throw error
       }
       notifySubscribers(requesting)
@@ -198,6 +231,7 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
       const previous = snapshot
       const stopped = previous.status === 'idle' ? previous : Object.freeze({ ...initialSnapshot })
       snapshot = stopped
+      diagnostics.finishIssue('stopped')
       resetMotion()
       try {
         source.stop()
@@ -206,6 +240,7 @@ export function createMoadaWithMotionSource(createSource: typeof createDeviceMot
       }
     },
     getSnapshot() { return snapshot },
+    getDiagnostics() { return diagnostics.read(thresholds) },
     setOptions,
     resetOptions() { setOptions(defaultThresholds) },
     subscribe(listener) {

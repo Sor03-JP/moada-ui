@@ -10,6 +10,8 @@ const pause = document.querySelector<HTMLButtonElement>('#pause-simulation')!
 const statusNotice = document.querySelector('#adapt-status')!
 const physicalStateLabel = document.querySelector('#physical-state')!
 const displayModeLabel = document.querySelector('#display-mode')!
+const readDiagnostics = document.querySelector<HTMLButtonElement>('#read-diagnostics')!
+const diagnosticsOutput = document.querySelector<HTMLPreElement>('#motion-diagnostics')!
 
 const messages: Record<MoadaStatus, string> = {
   idle: 'Motion adaptation is off.',
@@ -73,10 +75,12 @@ simulation.subscribe(render)
 render()
 enable.onclick = () => {
   moada = live
+  diagnosticsOutput.hidden = true
   void moada.start()
 }
 simulate.onclick = () => {
   moada = simulation
+  diagnosticsOutput.hidden = true
   void moada.start()
 }
 pause.onclick = () => {
@@ -84,3 +88,7 @@ pause.onclick = () => {
   render()
 }
 disable.onclick = () => moada.stop()
+readDiagnostics.onclick = () => {
+  diagnosticsOutput.textContent = JSON.stringify(moada.getDiagnostics(), null, 2)
+  diagnosticsOutput.hidden = false
+}
