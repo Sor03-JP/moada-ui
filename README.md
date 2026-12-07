@@ -1,5 +1,74 @@
 # moada-ui
-Headless UI library for motion-adaptive web interfaces
+Headless UI library for motion-adaptive web interfaces. Moada UI uses device motion to report a display mode. Your app controls the layout and CSS.
+
+## Install
+
+```sh
+npm install moada-ui
+# or
+pnpm add moada-ui
+yarn add moada-ui
+```
+
+The package ships JavaScript ES modules and TypeScript declarations. React 18 or 19 is optional and only needed for `moada-ui/react`.
+
+## Use with JavaScript or TypeScript
+
+In a web app that resolves npm imports, add controls and a panel that can use the current display mode.
+
+```html
+<button id="adapt-on" type="button">Enable motion</button>
+<button id="adapt-off" type="button">Disable motion</button>
+<p id="adapt-status" role="status"></p>
+<section id="adaptive-panel" data-display-mode="normal">Departure in 3 minutes</section>
+```
+
+```css
+#adaptive-panel[data-display-mode='walking'] { font-size: 1.25rem; }
+#adaptive-panel[data-display-mode='running'] { font-size: 1.5rem; }
+```
+
+```js
+import { createMoada } from 'moada-ui'
+
+const moada = createMoada()
+const enable = document.querySelector('#adapt-on')
+const disable = document.querySelector('#adapt-off')
+const notice = document.querySelector('#adapt-status')
+const panel = document.querySelector('#adaptive-panel')
+const messages = {
+  requesting: 'Waiting for motion data…',
+  denied: 'Motion sensor access was denied.',
+  unavailable: 'Motion sensors are unavailable.',
+}
+
+function render() {
+  const { displayMode, status } = moada.getSnapshot()
+  panel.dataset.displayMode = displayMode
+  const message = messages[status] ?? ''
+  if (notice.textContent !== message) notice.textContent = message
+}
+
+const unsubscribe = moada.subscribe(render)
+render()
+enable.onclick = () => void moada.start()
+disable.onclick = () => moada.stop()
+
+export function disposeMotion() {
+  unsubscribe()
+  moada.stop()
+  enable.onclick = null
+  disable.onclick = null
+}
+```
+
+Serve the app over HTTPS on a supported phone and call `start()` directly from the enable button. The normal display remains usable if access is denied or unavailable. Call `disposeMotion()` when removing this view.
+
+## Adjust sensitivity
+
+The initial RMS thresholds are 0.8 m/s² for walking and 3.4 m/s² for running. Use `moada.setOptions({ walkingThreshold: 0.9 })` to update one threshold, or `moada.resetOptions()` to restore both defaults. Both values must be finite and positive, and the walking threshold must be lower than the running threshold. Invalid values raise `RangeError` before settings are applied.
+
+For coding agents, the package includes [SKILL.md](./SKILL.md). Point the agent to `node_modules/moada-ui/SKILL.md` when asking it to integrate or troubleshoot Moada UI.
 
 ## Try the demo
 
