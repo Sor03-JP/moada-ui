@@ -50,7 +50,7 @@ function createClock() {
   }
 }
 
-function fixture(t, requestPermission) {
+function fixture(t, requestPermission, options) {
   const clock = createClock()
   const document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
   const browser = Object.assign(new EventTarget(), {
@@ -60,11 +60,29 @@ function fixture(t, requestPermission) {
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
   })
-  const moada = createMoadaWithMotionSource((notify) => createDeviceMotionSource(notify, {
-    getBrowser: () => browser,
-    now: clock.now,
-  }), clock)
-  t.after(moada.stop)
+  let moada
+  if (options !== undefined) {
+    moada = createMoada(options)
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+    globalThis.window = browser
+    t.after(() => {
+      try {
+        moada.stop()
+      } finally {
+        if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow)
+        else delete globalThis.window
+      }
+    })
+    t.mock.method(performance, 'now', clock.now)
+    t.mock.method(globalThis, 'setTimeout', clock.setTimeout)
+    t.mock.method(globalThis, 'clearTimeout', clock.clearTimeout)
+  } else {
+    moada = createMoadaWithMotionSource((notify) => createDeviceMotionSource(notify, {
+      getBrowser: () => browser,
+      now: clock.now,
+    }), clock)
+    t.after(moada.stop)
+  }
 
   function emitSample(x) {
     browser.dispatchEvent(Object.assign(new Event('devicemotion'), { acceleration: { x, y: 0, z: 0 } }))
@@ -159,6 +177,97 @@ test('publishes stable snapshots and maps stabilized physical states to display 
   feed(4_000, 4_000, 4)
   assert.equal(await restarted, 'active')
   assert.deepEqual(moada.getSnapshot(), activeNormal)
+})
+
+test('uses initial options, keeps updates after expiry, and resets to library defaults', async (t) => {
+  const { moada, feed, advanceTo } = fixture(t, undefined, { walkingThreshold: 2.5 })
+  const started = moada.start()
+  feed(0, 1_400, 2)
+  assert.equal(await started, 'active')
+  assert.equal(moada.getSnapshot().physicalState, 'stationary')
+
+  moada.setOptions({ walkingThreshold: 0.5, runningThreshold: 1.5 })
+  advanceTo(2_000)
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
+  feed(2_020, 3_400, 2)
+  assert.deepEqual(moada.getSnapshot(), activeNormal)
+  feed(3_420, 3_420, 2)
+  assert.equal(moada.getSnapshot().displayMode, 'running')
+
+  moada.resetOptions()
+  feed(3_440, 4_020, 2)
+  assert.equal(moada.getSnapshot().physicalState, 'walking')
+
+  feed(4_040, 4_820, 0.7)
+  assert.equal(moada.getSnapshot().physicalState, 'stationary')
+})
+
+test('rejects non-object options at creation and update', () => {
+  const moada = createMoada()
+  const error = { name: 'TypeError', message: 'options must be an object' }
+  for (const options of [null, 42, 'threshold', [], () => {}]) {
+    assert.throws(() => createMoada(options), error)
+    assert.throws(() => moada.setOptions(options), error)
+  }
+  assert.throws(() => moada.setOptions(), error)
+})
+
+test('validates threshold overrides and applies partial settings without losing samples', async (t) => {
+  assert.throws(() => createMoada({ walkingThreshold: 3.4 }), {
+    name: 'RangeError',
+    message: /walkingThreshold.*runningThreshold/,
+  })
+  const { moada, feed, startStable } = fixture(t)
+  const walking = await startStable()
+  const onChange = t.mock.fn()
+  moada.subscribe(onChange)
+
+  moada.setOptions({ runningThreshold: 1.5 })
+  assert.equal(moada.getSnapshot(), walking)
+  feed(1_420, 1_600, 2)
+  moada.setOptions({ walkingThreshold: 0.9 })
+  feed(1_620, 2_000, 2)
+  assert.equal(moada.getSnapshot(), walking)
+  moada.setOptions({})
+  moada.setOptions({ runningThreshold: undefined })
+  moada.setOptions({ walkingThreshold: 0.9 })
+
+  for (const name of ['walkingThreshold', 'runningThreshold']) {
+    for (const value of [0, -1, NaN, Infinity, '1.5', null, true]) {
+      assert.throws(() => moada.setOptions({ [name]: value }), {
+        name: 'RangeError',
+        message: `${name} must be finite and positive`,
+      })
+    }
+  }
+  assert.throws(() => moada.setOptions({ walkingThreshold: 2.5, runningThreshold: Infinity }), {
+    name: 'RangeError',
+    message: /runningThreshold.*finite and positive/,
+  })
+  for (const runningThreshold of [0.8, 0.9]) {
+    assert.throws(() => moada.setOptions({ runningThreshold }), {
+      name: 'RangeError',
+      message: /walkingThreshold.*runningThreshold/,
+    })
+  }
+  assert.equal(onChange.mock.callCount(), 0)
+  feed(2_020, 2_200, 2)
+  assert.equal(moada.getSnapshot().displayMode, 'running')
+
+  moada.resetOptions()
+  assert.equal(onChange.mock.callCount(), 1)
+  feed(2_220, 2_600, 2)
+  moada.resetOptions()
+  feed(2_620, 2_800, 2)
+  assert.equal(moada.getSnapshot().displayMode, 'walking')
+
+  moada.setOptions({ walkingThreshold: 2.5 })
+  feed(2_820, 3_400, 2)
+  assert.equal(moada.getSnapshot().physicalState, 'stationary')
+
+  moada.setOptions({ walkingThreshold: 4, runningThreshold: 5 })
+  feed(3_420, 4_800, 4.5)
+  assert.equal(moada.getSnapshot().physicalState, 'walking')
 })
 
 test('reports denial and can restart once permission is granted', async (t) => {

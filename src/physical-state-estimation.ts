@@ -1,4 +1,5 @@
 import type { MotionSample } from './device-motion.ts'
+import { defaultThresholds } from './moada-options.ts'
 
 const WINDOW_MS = 1_000
 const STATIONARY_WINDOW_MS = 400
@@ -7,8 +8,6 @@ const MAX_SAMPLE_GAP_MS = 100
 const MAX_EVALUATION_GAP_MS = 600
 const STABLE_DURATION_MS = 400
 const MAX_BUFFERED_SAMPLES = 1_024
-const WALKING_THRESHOLD = 0.8
-const RUNNING_THRESHOLD = 3.4
 
 export type PhysicalState = 'unknown' | 'stationary' | 'walking' | 'running'
 
@@ -28,7 +27,8 @@ type AppendResult = 'accepted' | 'invalid' | 'ignored'
 
 interface PhysicalStateEstimator {
   append(sample: MotionSample): AppendResult
-  evaluate(atMs: number): Evaluation
+  evaluate(atMs: number, thresholds?: typeof defaultThresholds): Evaluation
+  clearCandidate(): void
 }
 
 export function createPhysicalStateEstimator(startedAtMs: number): PhysicalStateEstimator {
@@ -94,7 +94,7 @@ export function createPhysicalStateEstimator(startedAtMs: number): PhysicalState
     return Math.min(Number.MAX_VALUE, scale * Math.sqrt(sumSquares / count))
   }
 
-  function evaluate(atMs: number): Evaluation {
+  function evaluate(atMs: number, { walkingThreshold, runningThreshold } = defaultThresholds): Evaluation {
     const windowStartMs = atMs - WINDOW_MS
     const previousEvaluationAtMs = lastEvaluationAtMs
     if (!Number.isFinite(atMs) || atMs < (previousEvaluationAtMs ?? startedAtMs)
@@ -108,13 +108,13 @@ export function createPhysicalStateEstimator(startedAtMs: number): PhysicalState
     prune(windowStartMs)
 
     const rms = windowStartMs < evictedThroughMs ? null : rmsInWindow(atMs, WINDOW_MS, 40)
-    const stationaryRms = rms !== null && rms >= WALKING_THRESHOLD ? rmsInWindow(atMs, STATIONARY_WINDOW_MS, 16) : undefined
-    const classificationRms = stationaryRms != null && stationaryRms < WALKING_THRESHOLD ? stationaryRms : rms
+    const stationaryRms = rms !== null && rms >= walkingThreshold ? rmsInWindow(atMs, STATIONARY_WINDOW_MS, 16) : undefined
+    const classificationRms = stationaryRms != null && stationaryRms < walkingThreshold ? stationaryRms : rms
 
     let classifiedState: PhysicalState = 'unknown'
     if (classificationRms !== null) {
-      if (classificationRms < WALKING_THRESHOLD) classifiedState = 'stationary'
-      else if (classificationRms < RUNNING_THRESHOLD) classifiedState = 'walking'
+      if (classificationRms < walkingThreshold) classifiedState = 'stationary'
+      else if (classificationRms < runningThreshold) classifiedState = 'walking'
       else classifiedState = 'running'
     }
 
@@ -132,5 +132,9 @@ export function createPhysicalStateEstimator(startedAtMs: number): PhysicalState
     return { status: 'evaluated', evaluatedAtMs: atMs, rms, stationaryRms, classificationRms, classifiedState, stabilizedState }
   }
 
-  return { append, evaluate }
+  return {
+    append,
+    evaluate,
+    clearCandidate() { candidate = undefined },
+  }
 }
