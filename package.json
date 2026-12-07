@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite demo",
     "build": "vite build demo --base ./ --outDir ../dist --emptyOutDir",
+    "lint": "node scripts/lint.mjs src/index.ts src/moada.ts demo/main.ts",
     "test": "node --test",
     "typecheck": "tsc --noEmit"
   },
