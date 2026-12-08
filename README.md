@@ -1,4 +1,10 @@
 # moada-ui
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/logo-full-white.png">
+  <img src="./docs/logo-full-black.png" alt="Moada UI logo" width="320">
+</picture>
+
 Headless UI library for motion-adaptive web interfaces. Moada UI uses device motion to report a display mode. Your app controls the layout and CSS.
 
 ## Install
